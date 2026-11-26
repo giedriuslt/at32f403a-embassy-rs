@@ -13,6 +13,12 @@ default = ["time-driver"]
 time-driver = ["dep:embassy-time-driver", "dep:embassy-time-queue-utils", "embassy-time/tick-hz-1_000"]
 rt = ["at32f4xx-pac/rt"]
 critical-section-single-core = ["cortex-m/critical-section-single-core"]
+# i2c::trace: a RAM table of the first bus transfers since boot, with
+# their error, the SCL/SDA lines and where the driver was interrupted, and
+# a start-delay knob that lets one image be re-booted with different
+# timings. Diagnostics for the FNB58's start-up investigation; costs about
+# 7 KiB and a few instructions per transfer.
+trace = []
 
 # Host tests need a critical-section implementation; embedded builds get it
 # from the board (or the critical-section-single-core feature).

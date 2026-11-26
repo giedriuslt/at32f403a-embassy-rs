@@ -31,6 +31,12 @@ use crate::pac::at32f403a::{CRM, I2C1, I2C2};
 /// stretching (a stuck bus fails at this bound rather than hanging).
 const STEP_TIMEOUT: Duration = Duration::from_millis(50);
 
+/// The loop count of [`I2c::wait_bus_free`]'s spin: the previous
+/// transfer's STOP finishes within a few microseconds of its return, so
+/// the wait usually costs one look. (`cortex_m::asm::delay` counts loop
+/// iterations of roughly three CPU cycles each, not cycles.)
+const FREE_POLL: u32 = 64;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     #[error("the peripheral did not reach the expected state in time")]
@@ -175,6 +181,271 @@ pub fn compute_timing(pclk_hz: u32, bus: Speed) -> core::result::Result<Timing, 
     }
 }
 
+/// A RAM record of the bus: one entry per [`I2c::transaction`], in call
+/// order from the first one after boot until the table is full.
+///
+/// Behind the crate's `trace` feature. Added for the FNB58 start-up
+/// investigation (r254): on that board a transfer early in boot failed
+/// on some firmware images and not on others, and nothing on the console
+/// said which transfer, with which error, or what the lines looked like
+/// (the answer is in [`I2c::wait_bus_free`]). The table costs one entry
+/// per transfer and is inert unless something reads it.
+#[cfg(feature = "trace")]
+pub mod trace {
+    use super::{Error, NoAcknowledgeSource};
+
+    /// Entries held: 256 transfers cover a whole boot with the meter,
+    /// accelerometer and PD start-up traffic, at 24 bytes each.
+    pub const CAP: usize = 256;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Entry {
+        /// The cycle counter at the call and at the return. Raw counts:
+        /// the counter wraps every 22.4 s at 192 MHz, and reads 0 until
+        /// [`enable_cycle_counter`] (or anything else) starts it — only
+        /// differences are meaningful.
+        pub start: u32,
+        pub end: u32,
+        /// The 7-bit address, or 0xff for a marker (see [`mark`]).
+        pub address: u8,
+        /// The operations, two bits each, least significant pair first:
+        /// bit 0 write, bit 1 read.
+        pub ops: u8,
+        /// Their byte lengths, four bits each (capped at 15), for the
+        /// first two operations.
+        pub lens: u8,
+        /// 0 for success, otherwise [`code`]'s number for the error.
+        pub result: u8,
+        /// The lines at the call and at the return: bit 1 SCL, bit 0
+        /// SDA. Read on PB6/PB7 — I2C1 on that board; the table is
+        /// written for I2C1 and I2C2 alike.
+        pub pins_in: u8,
+        pub pins_out: u8,
+        /// The longest interval between two status polls inside the
+        /// transfer, in cycle-counter units: what an interrupt or
+        /// anything else took away from the driver mid-transfer.
+        pub longest_poll_gap: u32,
+        /// When it began (the cycle counter at its first poll) and the
+        /// status flag the driver was waiting for: 1 STARTF, 2 ADDR7F,
+        /// 3 TDBE, 4 TDC, 5 RDBF, 6 the bus-free wait before a START.
+        pub gap_start: u32,
+        pub gap_step: u8,
+        /// STS1 and STS2 raw at the return.
+        pub sts1: u16,
+        pub sts2: u16,
+    }
+
+    pub const EMPTY: Entry = Entry {
+        start: 0,
+        end: 0,
+        address: 0,
+        ops: 0,
+        lens: 0,
+        result: 0,
+        pins_in: 0,
+        pins_out: 0,
+        longest_poll_gap: 0,
+        gap_start: 0,
+        gap_step: 0,
+        sts1: 0,
+        sts2: 0,
+    };
+
+    struct Table {
+        entries: [Entry; CAP],
+        len: usize,
+        dropped: u32,
+        last_poll: u32,
+        gap: u32,
+        gap_start: u32,
+        gap_step: u8,
+        /// Cycles to wait before a transfer's START (0 = none): see
+        /// [`set_start_delay`].
+        start_delay: u32,
+    }
+
+    // SAFETY of every access: one core, and no transfer yields — the
+    // writer finishes its entry without being preempted by the reader.
+    static mut TABLE: Table = Table {
+        entries: [EMPTY; CAP],
+        len: 0,
+        dropped: 0,
+        last_poll: 0,
+        gap: 0,
+        gap_start: 0,
+        gap_step: 0,
+        start_delay: 0,
+    };
+
+    /// Wait `cycles` before every transfer's START, on top of whatever
+    /// the callers already leave between transfers. This is a timing
+    /// knob that can be changed WITHOUT reflashing: on the FNB58 a
+    /// transfer early in boot fails on some firmware images and not on
+    /// others with no difference in the driver's code, so the dependence
+    /// has to be on timing this small — and one image re-booted across a
+    /// sweep of values can show where the edge is.
+    pub fn set_start_delay(cycles: u32) {
+        // SAFETY: see TABLE.
+        let table = unsafe { &mut *table() };
+        table.start_delay = cycles;
+    }
+
+    fn table() -> *mut Table {
+        core::ptr::addr_of_mut!(TABLE)
+    }
+
+    /// An [`Error`] as the number [`Entry::result`] carries: 1 Timeout,
+    /// 2 ArbitrationLoss, 3 Bus, 4 Overrun, 5 ClockTimeout, 6 a missing
+    /// acknowledge of the address, 7 of a data byte.
+    pub fn code(error: &Error) -> u8 {
+        match error {
+            Error::Timeout => 1,
+            Error::ArbitrationLoss => 2,
+            Error::Bus => 3,
+            Error::Overrun => 4,
+            Error::ClockTimeout => 5,
+            Error::NoAcknowledge(NoAcknowledgeSource::Address) => 6,
+            Error::NoAcknowledge(NoAcknowledgeSource::Data) => 7,
+        }
+    }
+
+    /// Start the core's cycle counter, which the entries are timed with.
+    /// Starting it twice is harmless.
+    pub fn enable_cycle_counter() {
+        // SAFETY: the core's debug registers carry no pin or peripheral
+        // state; starting the counter is all this does.
+        let mut core = unsafe { cortex_m::peripheral::Peripherals::steal() };
+        core.DCB.enable_trace();
+        core.DWT.enable_cycle_counter();
+    }
+
+    /// Put a marker row between transfers: `address` 0xff, `tag` in
+    /// `ops`, and the lines before and after whatever is being marked.
+    pub fn mark(tag: u8, pins_before: u8, pins_after: u8) {
+        let now = cycles();
+        push(Entry {
+            start: now,
+            end: now,
+            address: 0xff,
+            ops: tag,
+            lens: 0,
+            result: 0,
+            pins_in: pins_before,
+            pins_out: pins_after,
+            longest_poll_gap: 0,
+            gap_start: 0,
+            gap_step: 0,
+            sts1: 0,
+            sts2: 0,
+        });
+    }
+
+    /// The entries recorded so far, and how many found the table full.
+    pub fn with_entries<R>(read: impl FnOnce(&[Entry]) -> R) -> (R, u32) {
+        // SAFETY: see TABLE.
+        let table = unsafe { &*table() };
+        (read(&table.entries[..table.len]), table.dropped)
+    }
+
+    pub(super) fn cycles() -> u32 {
+        cortex_m::peripheral::DWT::cycle_count()
+    }
+
+    fn push(entry: Entry) {
+        // SAFETY: see TABLE.
+        let table = unsafe { &mut *table() };
+        if table.len == CAP {
+            table.dropped += 1;
+            return;
+        }
+        table.entries[table.len] = entry;
+        table.len += 1;
+    }
+
+    /// A transfer starts: its time, with the poll-gap watch reset.
+    pub(super) fn begin() -> u32 {
+        let now = cycles();
+        // SAFETY: see TABLE.
+        let table = unsafe { &mut *table() };
+        table.last_poll = now;
+        table.gap = 0;
+        table.gap_step = 0;
+        now
+    }
+
+    /// One status poll at `now`, while waiting for `step`: keep the
+    /// longest interval since the previous one, and where it was.
+    pub(super) fn poll(step: u8, now: u32) {
+        // SAFETY: see TABLE.
+        let table = unsafe { &mut *table() };
+        let gap = now.wrapping_sub(table.last_poll);
+        if gap > table.gap {
+            table.gap = gap;
+            table.gap_start = table.last_poll;
+            table.gap_step = step;
+        }
+        table.last_poll = now;
+    }
+
+    pub(super) fn start_delay() -> u32 {
+        // SAFETY: see TABLE.
+        unsafe { (*table()).start_delay }
+    }
+
+    /// A transfer returns.
+    pub(super) fn record(
+        start: u32,
+        address: u8,
+        ops: u8,
+        lens: u8,
+        result: u8,
+        pins_in: u8,
+        pins_out: u8,
+        sts1: u16,
+        sts2: u16,
+    ) {
+        push(Entry {
+            start,
+            end: cycles(),
+            address,
+            ops,
+            lens,
+            result,
+            pins_in,
+            pins_out,
+            longest_poll_gap: table_gap(),
+            gap_start: table_gap_start(),
+            gap_step: table_gap_step(),
+            sts1,
+            sts2,
+        });
+    }
+
+    fn table_gap() -> u32 {
+        // SAFETY: see TABLE.
+        unsafe { (*table()).gap }
+    }
+
+    fn table_gap_start() -> u32 {
+        // SAFETY: see TABLE.
+        unsafe { (*table()).gap_start }
+    }
+
+    fn table_gap_step() -> u8 {
+        // SAFETY: see TABLE.
+        unsafe { (*table()).gap_step }
+    }
+
+    /// The lines just now: bit 1 SCL, bit 0 SDA (I2C1 on PB6/PB7).
+    pub fn pins() -> u8 {
+        // SAFETY: a read of port B's input register at the PAC's constant address.
+        let idt = unsafe { &*crate::pac::at32f403a::GPIOB::ptr() }
+            .idt()
+            .read();
+        (u8::from(idt.idt6().bit()) << 1) | u8::from(idt.idt7().bit())
+    }
+}
+
 /// Which APB bus a peripheral instance hangs from (vendor `i2c_init`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Instance {
@@ -302,6 +573,44 @@ impl I2c {
             .modify(|_, w| w.genstop().variant(GENSTOP_A::Stop));
     }
 
+    /// Wait for the bus to be free before a transfer asks for its START.
+    ///
+    /// A transfer returns as soon as it has REQUESTED its STOP; the
+    /// controller completes the STOP on the bus a few microseconds later,
+    /// and the next transfer commonly begins inside that window. A START
+    /// requested before the STOP ends is held and generated right after
+    /// it. One requested at the instant the STOP completes is dropped:
+    /// nothing happens, the STARTF wait runs to its deadline, and the
+    /// STOP the error path then adds leaves the controller with both
+    /// requests pending — from the second such loss on it issued no
+    /// START at all, both lines idle, until a reset. Measured on the
+    /// FNB58 with a start-delay knob on one image: the same meter read
+    /// succeeded with its START requested roughly 4 us after the previous
+    /// return and timed out at roughly 5 us; 4 of 6 boots lost the bus
+    /// that way, none at any other delay, and none of 31 boots once this
+    /// wait was in. Which transfer pairs land on that instant is a
+    /// sub-microsecond property of the code's layout.
+    ///
+    /// BUSY clears exactly when the controller sees its own STOP, so
+    /// waiting for it puts the request after the completion instead of
+    /// onto it. A repeated START inside a transfer does not come here:
+    /// that bus is legitimately busy. A bus that never frees fails here
+    /// without any request pending, which the caller can then unwedge.
+    async fn wait_bus_free(&self) -> Result<()> {
+        let deadline = embassy_time::Instant::now() + STEP_TIMEOUT;
+        loop {
+            if !self.i2c.sts2().read().busyf().bit() {
+                return Ok(());
+            }
+            if embassy_time::Instant::now() >= deadline {
+                return Err(Error::Timeout);
+            }
+            cortex_m::asm::delay(FREE_POLL);
+            #[cfg(feature = "trace")]
+            trace::poll(6, trace::cycles());
+        }
+    }
+
     /// Wait until `ready` holds, returning its error if a status error
     /// latches first. The waker is registered before the flag check, so an
     /// interrupt between the two only re-polls.
@@ -320,6 +629,7 @@ impl I2c {
     /// deadline; at 192 MHz it is ~0.5% CPU per active transfer.
     async fn wait_until(
         &self,
+        step: u8,
         ready: impl Fn(&crate::pac::at32f403a::i2c1::sts1::R) -> bool,
     ) -> Result<()> {
         let deadline = embassy_time::Instant::now() + STEP_TIMEOUT;
@@ -338,6 +648,10 @@ impl I2c {
                 return Err(Error::Timeout);
             }
             cortex_m::asm::delay(1920);
+            #[cfg(feature = "trace")]
+            trace::poll(step, trace::cycles());
+            #[cfg(not(feature = "trace"))]
+            let _ = step;
         }
     }
 
@@ -362,10 +676,10 @@ impl I2c {
         self.i2c
             .ctrl1()
             .modify(|_, w| w.genstart().variant(GENSTART_A::Start));
-        self.wait_until(|sts| sts.startf().bit()).await?;
+        self.wait_until(1, |sts| sts.startf().bit()).await?;
         let byte = (address << 1) | u8::from(read);
         self.i2c.dt().write(|w| unsafe { w.dt().bits(byte) });
-        self.wait_until(|sts| sts.addr7f().bit()).await?;
+        self.wait_until(2, |sts| sts.addr7f().bit()).await?;
         Ok(())
     }
 
@@ -410,11 +724,11 @@ impl I2c {
 
     async fn write_bytes(&self, bytes: &[u8], last_in_transaction: bool) -> Result<()> {
         for &byte in bytes {
-            self.wait_until(|sts| sts.tdbe().bit()).await?;
+            self.wait_until(3, |sts| sts.tdbe().bit()).await?;
             self.i2c.dt().write(|w| unsafe { w.dt().bits(byte) });
         }
         if last_in_transaction {
-            self.wait_until(|sts| sts.tdc().bit()).await?;
+            self.wait_until(4, |sts| sts.tdc().bit()).await?;
             self.stop();
         }
         Ok(())
@@ -434,30 +748,30 @@ impl I2c {
         let mut index = 0;
         while remaining > 0 {
             if remaining == 1 {
-                self.wait_until(|sts| sts.rdbf().bit()).await?;
+                self.wait_until(5, |sts| sts.rdbf().bit()).await?;
                 buffer[index] = self.i2c.dt().read().dt().bits();
                 remaining -= 1;
             } else if remaining == 2 {
-                self.wait_until(|sts| sts.tdc().bit()).await?;
+                self.wait_until(4, |sts| sts.tdc().bit()).await?;
                 self.stop();
                 buffer[index] = self.i2c.dt().read().dt().bits();
                 index += 1;
                 buffer[index] = self.i2c.dt().read().dt().bits();
                 remaining = 0;
             } else if remaining == 3 {
-                self.wait_until(|sts| sts.tdc().bit()).await?;
+                self.wait_until(4, |sts| sts.tdc().bit()).await?;
                 // NACK from the next received byte on.
                 self.ack_set(false);
                 buffer[index] = self.i2c.dt().read().dt().bits();
                 index += 1;
-                self.wait_until(|sts| sts.tdc().bit()).await?;
+                self.wait_until(4, |sts| sts.tdc().bit()).await?;
                 self.stop();
                 buffer[index] = self.i2c.dt().read().dt().bits();
                 index += 1;
                 buffer[index] = self.i2c.dt().read().dt().bits();
                 remaining = 0;
             } else {
-                self.wait_until(|sts| sts.rdbf().bit()).await?;
+                self.wait_until(5, |sts| sts.rdbf().bit()).await?;
                 buffer[index] = self.i2c.dt().read().dt().bits();
                 index += 1;
                 remaining -= 1;
@@ -477,6 +791,63 @@ impl embedded_hal_async::i2c::I2c for I2c {
         address: u8,
         operations: &mut [embedded_hal_async::i2c::Operation<'_>],
     ) -> Result<()> {
+        #[cfg(not(feature = "trace"))]
+        {
+            self.transfer(address, operations).await
+        }
+        #[cfg(feature = "trace")]
+        {
+            let start = trace::begin();
+            let delay = trace::start_delay();
+            if delay != 0 {
+                cortex_m::asm::delay(delay);
+            }
+            let pins_in = trace::pins();
+            let result = self.transfer(address, operations).await;
+            // Two bits per operation, the first one in the least significant pair.
+            let ops = operations.iter().rev().fold(0, |code, operation| {
+                (code << 2)
+                    | match operation {
+                        embedded_hal_async::i2c::Operation::Write(_) => 1,
+                        embedded_hal_async::i2c::Operation::Read(_) => 2,
+                    }
+            });
+            let lens = operations.iter().take(2).enumerate().fold(0, |code, (i, operation)| {
+                let len = match operation {
+                    embedded_hal_async::i2c::Operation::Write(buffer) => buffer.len(),
+                    embedded_hal_async::i2c::Operation::Read(buffer) => buffer.len(),
+                };
+                code | (len.min(15) as u8) << (4 * i)
+            });
+            let code = result.as_ref().err().map_or(0, trace::code);
+            trace::record(
+                start,
+                address,
+                ops,
+                lens,
+                code,
+                pins_in,
+                trace::pins(),
+                // The status registers' meaningful bits are the low sixteen.
+                self.i2c.sts1().read().bits() as u16,
+                self.i2c.sts2().read().bits() as u16,
+            );
+            result
+        }
+    }
+}
+
+impl I2c {
+    /// The transfer itself; [`I2c::transaction`] wraps it for the trace
+    /// when that is built in.
+    async fn transfer(
+        &mut self,
+        address: u8,
+        operations: &mut [embedded_hal_async::i2c::Operation<'_>],
+    ) -> Result<()> {
+        // Before the first START: the previous transfer's STOP must be
+        // finished (see wait_bus_free).
+        self.wait_bus_free().await?;
         let last = operations.len().saturating_sub(1);
         for (i, operation) in operations.iter_mut().enumerate() {
             let is_last = i == last;
