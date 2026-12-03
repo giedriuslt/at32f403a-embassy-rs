@@ -21,6 +21,14 @@
 //! handlers call [`on_interrupt`], which wakes the task waiting for the next
 //! status change. Every wait is bounded by an Embassy timeout; a transfer
 //! that cannot progress latches its error and stops generating START/STOP.
+//!
+//! A START that never shows up (`STARTF` times out) or a `BUSYF` that never
+//! clears resets the controller itself (`CTRL1.RESET`, timing kept; see
+//! [`I2c::reset`]). The AT32F403A errata (ES0002, 1.4.2, rev A silicon)
+//! lists a dropped START condition, and the FNB58's rev-B part was seen
+//! doing the same (see [`I2c::wait_bus_free`]): after it the controller
+//! sat with START and STOP both requested and issued nothing until a
+//! reset, so freeing the lines alone did not recover the bus.
 
 use embassy_time::Duration;
 
@@ -512,6 +520,24 @@ impl I2c {
         Ok(this)
     }
 
+    /// Reset the controller (`CTRL1.RESET`), keeping its timing.
+    ///
+    /// Clears what the controller alone holds: a pending START or STOP
+    /// request, a `BUSYF` stuck with nothing on the bus, latched error
+    /// flags. A dropped START (AT32F403A errata 1.4.2, rev A; seen on
+    /// rev B too) leaves the controller issuing no START at all until
+    /// this. `CLKFREQ`, `CLKCTRL` and `TMRISE` are restored; the ACK
+    /// state is not, and need not be — every START sets it again.
+    /// Freeing a slave that holds SDA is a separate matter (the board's
+    /// GPIO pin dance).
+    pub fn reset(&mut self) {
+        self.reset_controller();
+    }
+
+    fn reset_controller(&self) {
+        reset_block(self.i2c);
+    }
+
     fn apply_timing(&self, timing: Timing) {
         self.i2c
             .ctrl1()
@@ -595,7 +621,8 @@ impl I2c {
     /// waiting for it puts the request after the completion instead of
     /// onto it. A repeated START inside a transfer does not come here:
     /// that bus is legitimately busy. A bus that never frees fails here
-    /// without any request pending, which the caller can then unwedge.
+    /// without any request pending, which the caller can then unwedge;
+    /// the controller is reset on the way out (see [`I2c::reset`]).
     async fn wait_bus_free(&self) -> Result<()> {
         let deadline = embassy_time::Instant::now() + STEP_TIMEOUT;
         loop {
@@ -603,6 +630,11 @@ impl I2c {
                 return Ok(());
             }
             if embassy_time::Instant::now() >= deadline {
+                // A BUSYF stuck with the lines idle is the controller's
+                // own state (the F1-style hang), which only a reset
+                // clears; if a slave really holds the bus the reset is
+                // harmless and the caller's unwedge still has to run.
+                self.reset_controller();
                 return Err(Error::Timeout);
             }
             cortex_m::asm::delay(FREE_POLL);
@@ -676,7 +708,17 @@ impl I2c {
         self.i2c
             .ctrl1()
             .modify(|_, w| w.genstart().variant(GENSTART_A::Start));
-        self.wait_until(1, |sts| sts.startf().bit()).await?;
+        match self.wait_until(1, |sts| sts.startf().bit()).await {
+            // A dropped START (errata 1.4.2): wait_until has just added a
+            // STOP request on top of the lost START, the state that
+            // issued nothing more until a reset. Reset now instead of
+            // leaving both pending.
+            Err(Error::Timeout) => {
+                self.reset_controller();
+                return Err(Error::Timeout);
+            }
+            result => result?,
+        }
         let byte = (address << 1) | u8::from(read);
         self.i2c.dt().write(|w| unsafe { w.dt().bits(byte) });
         self.wait_until(2, |sts| sts.addr7f().bit()).await?;
@@ -871,6 +913,49 @@ impl I2c {
         // bus held; every path here stops, so nothing to do.
         Ok(())
     }
+}
+
+/// Reset one I2C controller (`CTRL1.RESET` set, then cleared), keeping
+/// `CTRL2` (`CLKFREQ`), `CLKCTRL` and `TMRISE`, which the reset clears.
+/// They are restored with the controller disabled, then it is enabled
+/// again if it was enabled before — the order of `apply_timing`.
+fn reset_block(i2c: &RegisterBlock) {
+    let enabled = i2c.ctrl1().read().i2cen().bit();
+    let ctrl2 = i2c.ctrl2().read().bits();
+    let clkctrl = i2c.clkctrl().read().bits();
+    let tmrise = i2c.tmrise().read().bits();
+    i2c.ctrl1().write(|w| w.reset().reset());
+    // CTRL1 back to 0: out of reset, I2CEN still off.
+    i2c.ctrl1().write(|w| w.reset().not_reset());
+    // SAFETY: the values read back from these registers above.
+    i2c.ctrl2().write(|w| unsafe { w.bits(ctrl2) });
+    i2c.clkctrl().write(|w| unsafe { w.bits(clkctrl) });
+    i2c.tmrise().write(|w| unsafe { w.bits(tmrise) });
+    if enabled {
+        i2c.ctrl1()
+            .modify(|_, w| w.i2cen().variant(I2cenwWO::Enable));
+    }
+}
+
+/// [`I2c::reset`] for I2C1, for a caller that does not hold the driver
+/// (the FNB58's bus unwedge runs under the bus mutex, beside it).
+///
+/// Does nothing while I2C1's clock is off (`CRM.APB1EN.I2C1` clear), e.g.
+/// before [`I2c::new_i2c1`] has run: its registers cannot be written
+/// then, and there is no controller state to clear.
+///
+/// # Safety
+///
+/// No transfer may be in progress on I2C1, and nothing may touch its
+/// registers concurrently.
+pub unsafe fn reset_i2c1() {
+    // SAFETY: a read of the clock-enable register at the PAC's constant address.
+    let crm = unsafe { &*CRM::ptr() };
+    if !crm.apb1en().read().i2c1().bit() {
+        return;
+    }
+    // SAFETY: exclusive use of I2C1's registers is this function's contract.
+    reset_block(unsafe { &*I2C1::ptr() });
 }
 
 // The register enums re-exported for the driver's own use.
